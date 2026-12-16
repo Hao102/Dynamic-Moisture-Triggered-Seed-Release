@@ -69,6 +69,7 @@ def run_simulation(
     *,
     model=None,
     lateral_m=None,
+    use_model = True,
 ):
     # Build the control configuration from the dashboard inputs.
     config = dict(DEFAULT_CONFIG)
@@ -106,19 +107,24 @@ def run_simulation(
 
     # Run the moisture-triggered seed-release control simulation.
 
-    if model is None:
-        _, model = _resources()
+    active_model = None
+    if use_model:
+        if model is None:
+            _, active_model = _resources()
+        else:
+            active_model = model
 
     field_positions = np.asarray(field_positions, float)
     field_moisture = np.asarray(field_moisture, float)
     speed_time = np.asarray(speed_time, float)
     speed_values = np.asarray(speed_values, float)
 
-    lateral = (
-        float(lateral_m)
-        if lateral_m is not None
-        else _estimate_lateral(field_positions, field_moisture)
-    )
+    if lateral_m is not None:
+        lateral = float(lateral_m)
+    elif use_model:
+        lateral = _estimate_lateral(field_positions, field_moisture)
+    else:
+        lateral = 15.0
     depth_cm = 5.0
 
     # Create control-loop timestamps at the selected control frequency.
@@ -162,11 +168,11 @@ def run_simulation(
     # One independent controller per simulated row.
     controller = RealtimeController(
         config,
-        model=model,
+        model=active_model,
         lateral_m=lateral,
         depth_cm=depth_cm,
         window_size=3,
-        model_weight=0.2,
+        model_weight=0.2 if use_model else 0.0,
     )
 
     # Replay one new simulated sensor observation per control timestamp.
@@ -309,23 +315,24 @@ def run_simulation(
     # Sensor offset will determine observation lead time, not shift this lookup.
     sensor_positions_for_release = targets.copy()
 
-    release_moisture = np.interp(
-        sensor_positions_for_release,
-        field_positions,
-        field_moisture,
-    )
+    # Delete these lines? (dead code)
+    # release_moisture = np.interp(
+    #     sensor_positions_for_release,
+    #     field_positions,
+    #     field_moisture,
+    # )
 
-    RX = np.column_stack([
-        sensor_positions_for_release,
-        np.full(len(sensor_positions_for_release), lateral),
-        np.full(len(sensor_positions_for_release), depth_cm),
-        release_moisture,
-    ])
+    # RX = np.column_stack([
+    #     sensor_positions_for_release,
+    #     np.full(len(sensor_positions_for_release), lateral),
+    #     np.full(len(sensor_positions_for_release), depth_cm),
+    #     release_moisture,
+    # ])
 
-    # Predict moisture for each potential release location.
-    release_predictions, release_dominant, release_weights = (
-        model.predict_batch(RX)
-    )
+    # # Predict moisture for each potential release location.
+    # release_predictions, release_dominant, release_weights = (
+    #     model.predict_batch(RX)
+    # )
 
     release_times = np.interp(
         targets,

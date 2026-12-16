@@ -58,30 +58,34 @@ def base_rows(key):
     return out
 
 
-# predicted moisture along the seeder line at every depth
+# moisture along the seeder line at every depth (model-predicted or measured)
 @st.cache_data(show_spinner=False)
-def moisture_section(key, lateral_m):
+def moisture_section(key, lateral_m, use_model=True):
     df, model = get_data(key)
     path = build_path_dataframe(df, lateral_m, 5.0)
     pos = path["longitudinal_distance_m"].to_numpy(float)
     base = path["provided_moisture_vwc_pct"].to_numpy(float)
     D, P = np.meshgrid(DEPTHS_CM, pos, indexing="ij")
-    X = np.column_stack([P.ravel(), np.full(P.size, lateral_m), D.ravel(), np.tile(base, len(DEPTHS_CM))])
-    pred, dom, w = model.predict_batch(X)
-    return pos, pred.reshape(D.shape)
+    if use_model and model is not None:
+        X = np.column_stack([P.ravel(), np.full(P.size, lateral_m), D.ravel(), np.tile(base, len(DEPTHS_CM))])
+        pred, dom, w = model.predict_batch(X)
+        return pos, pred.reshape(D.shape)
+    return pos, np.tile(base, (len(DEPTHS_CM), 1))
 
 
-# predicted moisture for the whole block, only every 8th position so it stays fast
+# moisture for the whole block, only every 8th position so it stays fast
 @st.cache_data(show_spinner=False)
-def moisture_volume(key, step=8):
+def moisture_volume(key, step=8, use_model=True):
     df, model = get_data(key)
     pos_all = np.sort(df["longitudinal_distance_m"].unique())
     pos = pos_all[np.arange(0, len(pos_all), step)]
     base = base_rows(key)[:, np.arange(0, len(pos_all), step)]
     D, L, P = np.meshgrid(DEPTHS_CM, LATERAL_GRID, pos, indexing="ij")
-    X = np.column_stack([P.ravel(), L.ravel(), D.ravel(), np.broadcast_to(base, D.shape).ravel()])
-    pred, dom, w = model.predict_batch(X)
-    return pos, pred.reshape(D.shape)
+    if use_model and model is not None:
+        X = np.column_stack([P.ravel(), L.ravel(), D.ravel(), np.broadcast_to(base, D.shape).ravel()])
+        pred, dom, w = model.predict_batch(X)
+        return pos, pred.reshape(D.shape)
+    return pos, np.broadcast_to(base, D.shape).copy()
 
 
 # runs the seeder along the field using the control logic
@@ -97,6 +101,7 @@ def run_pass(
     min_d,
     max_d,
     sensor_offset_m,
+    use_model=True,
 ):
     df, model = get_data(key)
 
@@ -116,8 +121,9 @@ def run_pass(
         min_d,
         max_d,
         sensor_offset_m,
-        model=model,
-        lateral_m=lateral_m
+        model=model if use_model else None,
+        lateral_m=lateral_m,
+        use_model=use_model,
     )
 
     log["error_mm"] = log["actuator_depth_mm"] - log["target_depth_mm"]
@@ -163,7 +169,9 @@ def seeding_errors(rel, pos, prof, target, min_d_mm, max_d_mm, margin_m, max_see
 
 # rounds a list of numbers so the json stays small
 def rnd(a, k=2):
-    return [round(float(v), k) for v in a]
+    arr = np.asarray(a, dtype=float)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    return [round(float(v), k) for v in arr]
 
 
 # data sent to the animation
@@ -178,7 +186,8 @@ def build_payload(log, se, rel_t, pos, sec, top, vol, lateral_m):
         "depth0": float(DEPTHS_CM[0] * 10), "depth1": float(DEPTHS_CM[-1] * 10),
         "t": rnd(log["time_s"].to_numpy()[idx], 3), "x": rnd(log["position_m"].to_numpy()[idx], 3),
         "tgt": rnd(log["target_depth_mm"].to_numpy()[idx]), "act": rnd(log["actuator_depth_mm"].to_numpy()[idx]),
-        "pm": rnd(log["predicted_moisture_pct"].to_numpy()[idx]), "mm": rnd(log["measured_moisture_pct"].to_numpy()[idx]),
+        "pm": rnd(log["predicted_moisture_pct"].fillna(log["control_moisture_pct"]).fillna(log["measured_moisture_pct"]).to_numpy()[idx]),
+        "mm": rnd(log["measured_moisture_pct"].to_numpy()[idx]),
         "rel_t": rnd(rel_t, 3),
         "sd_t": rnd(se["time_s"].to_numpy(), 3), "sd_x": rnd(se["position_m"].to_numpy(), 3),
         "sd_tgt": rnd(se["target_depth_mm"].to_numpy()), "sd_act": rnd(se["actuator_depth_mm"].to_numpy()),
@@ -664,6 +673,12 @@ st.sidebar.header("Data")
 # optional upload, if nothing is uploaded we use the default files
 data_file = st.sidebar.file_uploader("Upload dataset CSV (optional)", type=["csv"])
 
+use_model = st.sidebar.checkbox(
+    "Use moisture prediction model (optional)",
+    value=False,
+    help="When unchecked, control logic runs purely on filtered sensor moisture without loading or training the ML model.",
+)
+
 DEFAULT_CSV = ROOT / "data" / "integration" / "final_semi_synthetic_winter_wheat_v2.csv"
 DEFAULT_MODEL = ROOT / "models" / "hao_mixture_gpr_runtime.joblib"
 data_bytes = data_file.getvalue() if data_file is not None else DEFAULT_CSV.read_bytes()
@@ -681,20 +696,23 @@ if key not in store():
         if not np.any(np.isclose(df_new["depth_cm"], 5.0)):
             st.error("The dataset needs rows at a depth of 5 cm.")
             st.stop()
-        model_new = None
-        # use the saved model for the default data, otherwise train a new one
-        if data_file is None and DEFAULT_MODEL.exists():
-            try:
-                model_new = HaoMixtureGPRRuntime.load(DEFAULT_MODEL)
-            except Exception:
-                model_new = None
-        if model_new is None:
-            with st.spinner("Training the model (about 10 seconds)..."):
-                model_new = HaoMixtureGPRRuntime().fit(df_new)
     except Exception as e:
         st.error("Could not load the data: " + str(e))
         st.stop()
-    store()[key] = (df_new, model_new)
+    store()[key] = (df_new, None)
+
+df, model = get_data(key)
+if use_model and model is None:
+    try:
+        if data_file is None and DEFAULT_MODEL.exists():
+            model = HaoMixtureGPRRuntime.load(DEFAULT_MODEL)
+        if model is None:
+            with st.spinner("Training the model (about 10 seconds)..."):
+                model = HaoMixtureGPRRuntime().fit(df)
+        store()[key] = (df, model)
+    except Exception as e:
+        st.error("Could not load or train the model: " + str(e))
+        st.stop()
 
 df, model = get_data(key)
 st.sidebar.caption("Using: " + (data_file.name if data_file is not None else "default dataset"))
@@ -756,8 +774,8 @@ if not st.session_state["simulation_started"]:
 
 # run the simulation
 with st.spinner("Running the seeder..."):
-    pos, sec = moisture_section(key, lateral_m)
-    log, rel = run_pass(key, *params)
+    pos, sec = moisture_section(key, lateral_m,use_model=use_model)
+    log, rel = run_pass(key, *params, use_model=use_model)
 
 # No releases generated case
 if rel.empty:
@@ -814,9 +832,9 @@ with tab_anim:
     # errors for a small sample of seeds, used by both the animation and the 3d model
     seeds = rel.iloc[::max(1, len(rel) // 250)]
     se = seeding_errors(seeds, pos, sec, target_m, params[6], params[7], margin_m, max_seeds=1000)
-    vpos, vol = moisture_volume(key)
+    vpos, vol = moisture_volume(key, use_model=use_model)
     payload = build_payload(log, se, rel["time_s"].to_numpy(), pos, sec, base_rows(key), vol, lateral_m)
-    show_page(HTML.replace("__DATA__", json.dumps(payload)), 1010)
+    show_page(HTML.replace("__DATA__", json.dumps(payload, allow_nan=False)), 1010)
 
 # tab 2: 3d moisture model
 with tab_3d:
