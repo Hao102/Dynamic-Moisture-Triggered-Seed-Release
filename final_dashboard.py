@@ -798,16 +798,13 @@ params = (lateral_m, spacing_mm / 1000, control_dt_s, tau_ms / 1000,
 # ---- main page ----
 st.title("Dynamic Moisture-Triggered Seed Release")
 
-if "simulation_started" not in st.session_state:
-    st.session_state["simulation_started"] = False
-
 if submitted:
-    st.session_state["simulation_started"] = True
+    st.session_state["last_run_key"] = key
 
-if not st.session_state["simulation_started"]:
+if st.session_state.get("last_run_key") != key:
     st.info(
-        "Configure the settings in the sidebar, then click "
-        "'Run Simulation' to start."
+        "Dataset loaded. Configure your settings in the sidebar, then click "
+        "**Run Simulation** to start."
     )
     st.stop()
 
@@ -850,11 +847,15 @@ if rel.empty:
 err = log["error_mm"].to_numpy()
 spacing = rel["position_m"].diff().dropna() * 1000
 c = st.columns(5)
-c[0].metric("Seeds released", f"{len(rel):,}")
-c[1].metric("Mean spacing", f"{spacing.mean():.2f} mm", f"target {spacing_mm} mm")
-c[2].metric("Mean actuator gap", f"{np.abs(err).mean():.2f} mm")
-c[3].metric("Largest gap", f"{np.abs(err).max():.2f} mm")
-c[4].metric("Depth error ≤ 1 mm", f"{(np.abs(err) <= 1).mean() * 100:.0f}%")
+c[0].metric("Seeds released", f"{len(rel):,}",help="Total no. of seeds dropped during this pass")
+c[1].metric("Mean spacing", f"{spacing.mean():.2f} mm", f"target {spacing_mm} mm", 
+            help="Average distance between consecutive seeds compared to your target.")
+c[2].metric("Mean depth lag", f"{np.abs(err).mean():.2f} mm",
+            help="Average difference between the depth requested by the controller and the depth the actuator actually reached.")
+c[3].metric("Largest gap", f"{np.abs(err).max():.2f} mm",
+            help="Worst-case difference between requested and actual depth during sudden moisture changes.")
+c[4].metric("Depth error ≤ 1 mm", f"{(np.abs(err) <= 1).mean() * 100:.0f}%",
+            help="Percentage of seeds planted within 1 mm of the requested depth.")
 
 tab_anim, tab_3d, tab_err, tab_data, tab_control = st.tabs(
     [
