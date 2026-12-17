@@ -20,6 +20,7 @@ from interface import DEFAULT_CONFIG
 from prediction_control.dashboard_bridge import run_simulation
 from prediction_control.dataset_pipeline import REQUIRED_DATA_COLUMNS, build_path_dataframe
 from prediction_control.hao_model_runtime import HaoMixtureGPRRuntime
+from prediction_control.raw_data_importer import load_any_dataset
 
 st.set_page_config(page_title="Seed Release Dashboard", layout="wide")
 
@@ -45,6 +46,7 @@ def get_data(key):
 def base_rows(key):
     df, model = get_data(key)
     lines = []
+    base_depth = float(df["depth_cm"].min())
     for lat in LATERAL_LINES:
         rows = df[(np.isclose(df.depth_cm, 5)) & (np.isclose(df.lateral_distance_m, lat))]
         rows = rows.sort_values("longitudinal_distance_m")
@@ -62,7 +64,7 @@ def base_rows(key):
 @st.cache_data(show_spinner=False)
 def moisture_section(key, lateral_m, use_model=True):
     df, model = get_data(key)
-    path = build_path_dataframe(df, lateral_m, 5.0)
+    path = build_path_dataframe(df, lateral_m, float(df["depth_cm"].min()))
     pos = path["longitudinal_distance_m"].to_numpy(float)
     base = path["provided_moisture_vwc_pct"].to_numpy(float)
     D, P = np.meshgrid(DEPTHS_CM, pos, indexing="ij")
@@ -105,7 +107,7 @@ def run_pass(
 ):
     df, model = get_data(key)
 
-    path = build_path_dataframe(df, lateral_m, 5.0)
+    path = build_path_dataframe(df, lateral_m, float(df["depth_cm"].min()))
     speed = path["tractor_speed_kmh"].to_numpy(float) / 3.6
 
     log, rel = run_simulation(
@@ -678,24 +680,32 @@ use_model = st.sidebar.checkbox(
     value=False,
     help="When unchecked, control logic runs purely on filtered sensor moisture without loading or training the ML model.",
 )
+with st.sidebar.expander("Raw CSV import options"):
+  raw_speed_kmh = st.slider(
+      "Simulated tractor speed (km/h)", 1.0, 20.0, value=10.0, step=0.5,
+      help="Used only when the uploaded CSV does not include tractor_speed_kmh / time_s.",
+  )
+  raw_depth_cm = st.number_input(
+      "Sensor measurement depth (cm)", 1.0, 30.0, value=5.0, step=0.5,
+      help="Constant depth used only when the uploaded CSV does not include a depth_cm column.",
+  )
 
 DEFAULT_CSV = ROOT / "data" / "integration" / "final_semi_synthetic_winter_wheat_v2.csv"
 DEFAULT_MODEL = ROOT / "models" / "hao_mixture_gpr_runtime.joblib"
 data_bytes = data_file.getvalue() if data_file is not None else DEFAULT_CSV.read_bytes()
 # the key changes when the file changes, so results are recalculated
-key = hashlib.md5(data_bytes).hexdigest()
+key = hashlib.md5(
+    data_bytes + f"|{raw_speed_kmh}|{raw_depth_cm}".encode()
+).hexdigest()
 
 # load the data and the model the first time we see this file
 if key not in store():
     try:
-        df_new = pd.read_csv(io.BytesIO(data_bytes))
-        missing = sorted(REQUIRED_DATA_COLUMNS - set(df_new.columns))
-        if missing:
-            st.error("The dataset is missing these columns: " + ", ".join(missing))
-            st.stop()
-        if not np.any(np.isclose(df_new["depth_cm"], 5.0)):
-            st.error("The dataset needs rows at a depth of 5 cm.")
-            st.stop()
+        df_new, fmt = load_any_dataset(
+            data_bytes,
+            default_speed_kmh=raw_speed_kmh,
+            default_depth_cm=raw_depth_cm,
+        )
     except Exception as e:
         st.error("Could not load the data: " + str(e))
         st.stop()
@@ -719,37 +729,66 @@ st.sidebar.caption("Using: " + (data_file.name if data_file is not None else "de
 
 # lateral lines and depths come from the data
 LATERAL_LINES = np.sort(df["lateral_distance_m"].unique().astype(float))
-LATERAL_GRID = np.round(np.linspace(LATERAL_LINES.min(), LATERAL_LINES.max(), 13), 3)
+if len(LATERAL_LINES) == 1:
+    LATERAL_GRID = LATERAL_LINES.copy()
+else:
+    LATERAL_GRID = np.round(np.linspace(LATERAL_LINES.min(), LATERAL_LINES.max(), 13), 3)
 depths = np.sort(df["depth_cm"].unique().astype(float))
-DEPTHS_CM = np.linspace(depths.min(), depths.max(), 11)
+if len(depths) == 1:
+    DEPTHS_CM = np.linspace(depths[0], max(depths[0] + 10.0, 15.0), 11)
+else:
+    DEPTHS_CM = np.linspace(depths.min(), depths.max(), 11)
 default_lat = float(LATERAL_GRID[np.argmin(np.abs(LATERAL_GRID - np.median(LATERAL_LINES)))])
-depth_min = int(round(depths.min() * 10))
-depth_max = int(round(depths.max() * 10))
+depth_min = int(round(DEPTHS_CM.min() * 10))
+depth_max = int(round(DEPTHS_CM.max() * 10))
 
 # ---- sidebar: settings ----
 with st.sidebar.form("controls"):
     st.header("Settings")
-    lateral_m = st.select_slider("Seeder line across the field (m)", options=[float(v) for v in LATERAL_GRID], value=default_lat)
-    spacing_mm = st.slider("Seed spacing (mm)", 10, 60, 30)
-    depth_range = st.slider("Seeding depth range (mm)", 0, depth_max + 10, (depth_min, depth_max))
-    moist_range = st.slider("Moisture range mapped to depth (%)", 0.0, 15.0,
-                            (float(DEFAULT_CONFIG["min_moisture"]), float(DEFAULT_CONFIG["max_moisture"])), step=0.5)
-    tau_ms = st.slider("Assumed actuator speed (response time constant, ms)", 10, 500, 150, step=10,
-      help="Simulation assumption, not a measured hydraulic specification. ")
-    command_rate_hz = st.slider("Depth-command update rate (Hz)", 1.0, 100.0, 10.0, step=1.0,
-      help=(
-          "How often the controller updates the requested depth. "
-          "This is not the seed-release rate or the actuator travel speed."
-      ),
+
+    if len(LATERAL_LINES) == 1:
+        lateral_m = float(LATERAL_LINES[0])
+    else:
+        row_options = [float(v) for v in LATERAL_LINES]
+        lateral_m = st.selectbox(
+            "Field row to simulate",
+            options=row_options,
+            index=int(np.argmin(np.abs(LATERAL_LINES - np.median(LATERAL_LINES)))),
+            format_func=lambda v: f"Row {row_options.index(v) + 1} ({v:g} m)",
+            help="Select which measured row from the uploaded dataset to simulate.",
+        )
+
+    spacing_mm = st.slider("Target seed spacing (mm)", 10, 60, 30,
+        help="Desired distance between consecutive seeds along the row.",
     )
+    depth_range = st.slider( "Allowed planting depth (mm)", 0, depth_max + 10, (depth_min, depth_max),
+        help="Shallowest and deepest depth the seeder can plant. Drier soil plants deeper; wetter soil plants shallower.",
+    )
+    target_m = st.slider("Ideal soil moisture (%)", 1.0, 9.0, 3.5, step=0.1,
+        help="Target soil moisture used to evaluate seed placement accuracy.",
+    )
+
+    with st.expander("Advanced hardware settings"):
+        tau_ms = st.slider("Actuator response time (ms)", 10, 500, 150, step=10,
+            help="How fast the mechanical depth actuator reacts to a new depth command (lower = faster).",
+        )
+        command_rate_hz = st.slider("Controller update rate (Hz)", 1.0, 100.0, 10.0, step=1.0,
+            help="How many times per second the controller reads moisture and updates target depth.",
+        )
+        sensor_offset_m = st.slider("Sensor-to-seeder distance (m)", 0.0, 2.0, float(DEFAULT_CONFIG["sensor_offset_m"]), 0.05,
+            help="Physical distance the moisture sensor sits ahead of the seed release chute.",
+        )
+
     control_dt_s = 1.0 / float(command_rate_hz)
-    target_m = st.slider("Target moisture (%)", 1.0, 9.0, 3.5, step=0.1)
-    margin_m = st.slider("Horizontal margin (m)", 0.25, 5.0, 1.0, step=0.25)
-    # Added this from the control logic
-    sensor_offset_m = st.slider("Sensor offset (m)", 0.0, 2.0, float(DEFAULT_CONFIG["sensor_offset_m"]), 0.05)
+    moist_range = (
+        float(DEFAULT_CONFIG["min_moisture"]),
+        float(DEFAULT_CONFIG["max_moisture"]),
+    )
+    margin_m = 1.0
+
     submitted = st.form_submit_button(
-      "Run Simulation",
-      type="primary",
+        "Run Simulation",
+        type="primary",
     )
 
 # settings in the units the simulation wants (seconds and metres)
